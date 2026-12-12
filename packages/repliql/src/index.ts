@@ -1,3 +1,4 @@
+export { Database } from './database'
 export type { DatabaseSchema } from './database/schema'
 
 export { repliqlExchange } from './repliqlExchange'

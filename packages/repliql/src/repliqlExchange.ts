@@ -1,7 +1,6 @@
 import {
   queryToChangeSubscription,
   type ChangeSubscription,
-  type ReactiveKysely,
   type RowUpdate,
   type AnyTable,
   changeSubscriptionTables,
@@ -51,8 +50,8 @@ import {
   tap,
 } from 'wonka'
 
-import { Database } from './database'
-import { type DatabaseSchema } from './database/schema'
+import type { Database } from './database'
+import type { DatabaseSchema } from './database/schema'
 import { MutationsProcessor } from './MutationsProcessor'
 import { persistOperationResult } from './persistOperationResult'
 
@@ -80,15 +79,13 @@ export type Resolvers = {
 }
 
 type RepliqlExchangeConfig = {
-  kysely: ReactiveKysely<DatabaseSchema>
+  db: Database<DatabaseSchema>
   resolvers: Resolvers
 }
 
-export function repliqlExchange({ kysely, resolvers }: RepliqlExchangeConfig): Exchange {
+export function repliqlExchange({ db, resolvers }: RepliqlExchangeConfig): Exchange {
   return ({ forward, ...input }) => {
     return _operations$ => {
-      const db = new Database({ kysely })
-
       const mutationsProcessor = new MutationsProcessor({
         db,
         client: input.client,
@@ -114,7 +111,7 @@ export function repliqlExchange({ kysely, resolvers }: RepliqlExchangeConfig): E
           return
         }
 
-        const sub = pipe(kysely.getTableRowUpdateSource(table), subscribe(onTableRowUpdate))
+        const sub = pipe(db.client.getTableRowUpdateSource(table), subscribe(onTableRowUpdate))
         rowUpdateSubscriptionByTable.set(table, sub)
       }
 
@@ -267,7 +264,9 @@ export function repliqlExchange({ kysely, resolvers }: RepliqlExchangeConfig): E
           // Ensure we watch each table from sub
           const tables = changeSubscriptionTables(changeSub)
           if (tables === MATCH_ALL) {
-            kysely.getAllTables().then(tables => tables.map(table => watchTableRowUpdates(table)))
+            db.client
+              .getAllTables()
+              .then(tables => tables.map(table => watchTableRowUpdates(table)))
           } else {
             for (const table of tables) {
               watchTableRowUpdates(table)
