@@ -128,9 +128,10 @@ export function repliqlExchange({ kysely, resolvers }: RepliqlExchangeConfig): E
             }
 
             const isStale =
-              rowUpdate.newRow &&
-              'updatedByOperationKey' in rowUpdate.newRow &&
-              rowUpdate.newRow?.updatedByOperationKey !== opKey &&
+              (!rowUpdate.newRow ||
+                (rowUpdate.newRow &&
+                  'updatedByOperationKey' in rowUpdate.newRow &&
+                  rowUpdate.newRow.updatedByOperationKey !== opKey)) &&
               changeSubs.some(changeSub => isChangeSubscriptionUpdate(changeSub, rowUpdate))
 
             if (isStale) {
