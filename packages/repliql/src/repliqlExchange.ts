@@ -2,12 +2,12 @@ import {
   queryToChangeSubscription,
   type ChangeSubscription,
   type RowUpdate,
-  type AnyTable,
   changeSubscriptionTables,
   MATCH_ALL,
   compileChangeSubscription,
   type CompiledChangeSubscription,
   isChangeSubscriptionUpdate,
+  ReactiveKysely,
 } from '@repliql/reactive-kysely'
 import {
   randomId,
@@ -36,6 +36,7 @@ import {
   makeErrorResult,
 } from '@urql/core'
 import DataLoader from 'dataloader'
+import type { SelectQueryBuilder } from 'kysely'
 import {
   filter,
   make,
@@ -55,38 +56,51 @@ import type { DatabaseSchema } from './database/schema'
 import { MutationsProcessor } from './MutationsProcessor'
 import { persistOperationResult } from './persistOperationResult'
 
-type BaseResolverContext = {
+type BaseResolverContext<SchemaExtension extends object> = {
   operation: Operation
   queryById: DataLoader<string, { id: string; data: unknown } | undefined>
   entityByRef: DataLoader<string, Entity | undefined>
   filterEntityPointers: (
     args: Parameters<Database['selectEntityPointersQuery']>[0],
   ) => Promise<EntityPointer[]>
+  executeSelect: <O>(
+    build: (
+      db: ReactiveKysely<DatabaseSchema & SchemaExtension>,
+    ) => SelectQueryBuilder<any, any, O>,
+  ) => Promise<O[]>
 }
 
-type FieldResolverContext = BaseResolverContext & {
+type FieldResolverContext<SchemaExtension extends object> = BaseResolverContext<SchemaExtension> & {
   markAsStale: () => void
 }
 
-type MutationResolverContext = BaseResolverContext & {
-  patchEntity: (entity: Entity) => Promise<Entity>
-}
+type MutationResolverContext<SchemaExtension extends object> =
+  BaseResolverContext<SchemaExtension> & {
+    patchEntity: (entity: Entity) => Promise<Entity>
+  }
 
-export type Resolvers = {
+export type Resolvers<SchemaExtension extends object = {}> = {
   [K in 'Query' | 'Mutation' | (string & {})]: K extends 'Mutation'
-    ? Record<string, FieldResolver<MutationResolverContext>>
-    : Record<string, FieldResolver<FieldResolverContext>>
+    ? Record<string, FieldResolver<MutationResolverContext<SchemaExtension>>>
+    : Record<string, FieldResolver<FieldResolverContext<SchemaExtension>>>
 }
 
-type RepliqlExchangeConfig = {
-  db: Database<DatabaseSchema>
-  resolvers: Resolvers
+type RepliqlExchangeConfig<SchemaExtension extends object> = {
+  db: Database<SchemaExtension>
+  resolvers: Resolvers<SchemaExtension>
 }
 
-export function repliqlExchange({ db, resolvers }: RepliqlExchangeConfig): Exchange {
+// Change subscriptions can target repliql's tables or the app's tables,
+// and are only ever handled by table name
+type AnyChangeSubscription = ChangeSubscription<any>
+
+export function repliqlExchange<SchemaExtension extends object = {}>({
+  db,
+  resolvers,
+}: RepliqlExchangeConfig<SchemaExtension>): Exchange {
   return ({ forward, ...input }) => {
     return _operations$ => {
-      const mutationsProcessor = new MutationsProcessor({
+      const mutationsProcessor = new MutationsProcessor<SchemaExtension>({
         db,
         client: input.client,
       })
@@ -104,18 +118,20 @@ export function repliqlExchange({ db, resolvers }: RepliqlExchangeConfig): Excha
         onAdd: operation => ({ operation, changeSubs: [] }),
       })
 
-      const rowUpdateSubscriptionByTable = new Map<AnyTable<DatabaseSchema>, Subscription>()
+      // Watched tables come from change subscriptions, so they can be any table name
+      const reactiveDb: ReactiveKysely = db.repliqlClient
+      const rowUpdateSubscriptionByTable = new Map<string, Subscription>()
 
-      function watchTableRowUpdates(table: AnyTable<DatabaseSchema>) {
+      function watchTableRowUpdates(table: string) {
         if (rowUpdateSubscriptionByTable.has(table)) {
           return
         }
 
-        const sub = pipe(db.client.getTableRowUpdateSource(table), subscribe(onTableRowUpdate))
+        const sub = pipe(reactiveDb.getTableRowUpdateSource(table), subscribe(onTableRowUpdate))
         rowUpdateSubscriptionByTable.set(table, sub)
       }
 
-      function onTableRowUpdate(rowUpdate: RowUpdate<DatabaseSchema, AnyTable<DatabaseSchema>>) {
+      function onTableRowUpdate(rowUpdate: RowUpdate) {
         lockAndFlushStaleOperations(() => {
           // Match any operation that depends on that row update
           for (const [opKey, { changeSubs }] of liveQueryOperations.entries()) {
@@ -124,11 +140,11 @@ export function repliqlExchange({ db, resolvers }: RepliqlExchangeConfig): Excha
               continue
             }
 
+            // Skip rows this operation wrote itself.
+            const isOwnWrite = rowUpdate.newRow?.updatedByOperationKey === opKey
+
             const isStale =
-              (!rowUpdate.newRow ||
-                (rowUpdate.newRow &&
-                  'updatedByOperationKey' in rowUpdate.newRow &&
-                  rowUpdate.newRow.updatedByOperationKey !== opKey)) &&
+              !isOwnWrite &&
               changeSubs.some(changeSub => isChangeSubscriptionUpdate(changeSub, rowUpdate))
 
             if (isStale) {
@@ -187,7 +203,7 @@ export function repliqlExchange({ db, resolvers }: RepliqlExchangeConfig): Excha
       function watchOperation(
         operation: Operation,
         visits: {
-          changeSubscriptions: ChangeSubscription<DatabaseSchema>[]
+          changeSubscriptions: AnyChangeSubscription[]
           entities: { [key: string]: Set<string> }
           queries: string[]
         },
@@ -198,9 +214,7 @@ export function repliqlExchange({ db, resolvers }: RepliqlExchangeConfig): Excha
         }
 
         // Watch changes
-        const changeSubscriptions: ChangeSubscription<DatabaseSchema>[] = [
-          ...visits.changeSubscriptions,
-        ]
+        const changeSubscriptions: AnyChangeSubscription[] = [...visits.changeSubscriptions]
 
         const watchedQueryIds = visits.queries as string[]
         if (watchedQueryIds.length) {
@@ -217,7 +231,7 @@ export function repliqlExchange({ db, resolvers }: RepliqlExchangeConfig): Excha
                 data: true,
               },
             },
-          })
+          } satisfies ChangeSubscription<DatabaseSchema>)
         }
 
         const watchedEntities = visits.entities as {
@@ -253,7 +267,7 @@ export function repliqlExchange({ db, resolvers }: RepliqlExchangeConfig): Excha
                 data,
               },
             },
-          })
+          } satisfies ChangeSubscription<DatabaseSchema>)
         }
 
         const compiledChangeSubs: CompiledChangeSubscription[] = []
@@ -264,7 +278,7 @@ export function repliqlExchange({ db, resolvers }: RepliqlExchangeConfig): Excha
           // Ensure we watch each table from sub
           const tables = changeSubscriptionTables(changeSub)
           if (tables === MATCH_ALL) {
-            db.client
+            reactiveDb
               .getAllTables()
               .then(tables => tables.map(table => watchTableRowUpdates(table)))
           } else {
@@ -302,7 +316,7 @@ export function repliqlExchange({ db, resolvers }: RepliqlExchangeConfig): Excha
         })
 
         const visits: {
-          changeSubscriptions: ChangeSubscription<DatabaseSchema>[]
+          changeSubscriptions: AnyChangeSubscription[]
           entities: { [key: string]: Set<string> }
           queries: string[]
         } = { entities: {}, queries: [], changeSubscriptions: [] }
@@ -317,48 +331,64 @@ export function repliqlExchange({ db, resolvers }: RepliqlExchangeConfig): Excha
           visits.entities[ref].add(fieldName)
         }
 
-        const filterEntityPointers: BaseResolverContext['filterEntityPointers'] = async args => {
-          const query = db.selectEntityPointersQuery(args)
+        const filterEntityPointers: BaseResolverContext<SchemaExtension>['filterEntityPointers'] =
+          async args => {
+            const query = db.selectEntityPointersQuery(args)
 
-          const changeSub = queryToChangeSubscription(query)
-          if (changeSub) {
-            visits.changeSubscriptions.push(changeSub)
+            const changeSub = queryToChangeSubscription(query)
+            if (changeSub) {
+              visits.changeSubscriptions.push(changeSub)
+            }
+
+            return query.execute()
           }
 
-          return query.execute()
-        }
+        const executeSelect: BaseResolverContext<SchemaExtension>['executeSelect'] =
+          async queryBuilder => {
+            const query = queryBuilder(db.extendedClient)
 
-        const patchEntity: MutationResolverContext['patchEntity'] = async entity => {
-          operation.context.optimistic = true
+            const changeSub = queryToChangeSubscription(query)
+            if (changeSub) {
+              visits.changeSubscriptions.push(changeSub)
+            }
 
-          const entities = await db.patchEntities({
-            mutationId: mutation!.id,
-            byOperationKey: operation.key,
-            entities: [entity],
-          })
+            return query.execute()
+          }
 
-          return entities?.[0] || entity
-        }
+        const patchEntity: MutationResolverContext<SchemaExtension>['patchEntity'] =
+          async entity => {
+            operation.context.optimistic = true
+
+            const entities = await db.patchEntities({
+              mutationId: mutation!.id,
+              byOperationKey: operation.key,
+              entities: [entity],
+            })
+
+            return entities?.[0] || entity
+          }
 
         let isStale = false
         const markAsStale = () => {
           isStale = true
         }
 
-        const fieldResolverContext: FieldResolverContext = {
+        const fieldResolverContext: FieldResolverContext<SchemaExtension> = {
           markAsStale,
           operation,
           filterEntityPointers,
           entityByRef,
           queryById,
+          executeSelect,
         }
 
-        const mutationResolverContext: MutationResolverContext = {
+        const mutationResolverContext: MutationResolverContext<SchemaExtension> = {
           operation,
           filterEntityPointers,
           entityByRef,
           queryById,
           patchEntity,
+          executeSelect,
         }
 
         // Filter undefined values from variables before calling execute()
@@ -392,7 +422,7 @@ export function repliqlExchange({ db, resolvers }: RepliqlExchangeConfig): Excha
               }
             }
 
-            const parentType: keyof Resolvers = parent
+            const parentType: keyof Resolvers<SchemaExtension> = parent
               ? parent.__typename
               : info.rootOperation === 'query'
                 ? 'Query'

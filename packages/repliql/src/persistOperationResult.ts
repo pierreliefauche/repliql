@@ -10,11 +10,13 @@ import type { OperationResult } from '@urql/core'
 
 import type { Database } from './database'
 
-type PersistOperationResultConfig = {
-  db: Database
+type PersistOperationResultConfig<SchemaExtension extends object = {}> = {
+  db: Database<SchemaExtension>
 }
 
-export function persistOperationResult({ db }: PersistOperationResultConfig) {
+export function persistOperationResult<SchemaExtension extends object = {}>({
+  db,
+}: PersistOperationResultConfig<SchemaExtension>) {
   return async (operationResult: OperationResult) => {
     if (operationResult.error) {
       return

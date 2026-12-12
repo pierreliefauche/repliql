@@ -11,19 +11,27 @@ import {
   type ResolvedMutationStatus,
 } from './schema'
 
-type DatabaseConfig<DB extends DatabaseSchema = DatabaseSchema> = {
-  kysely: ReactiveKysely<DB>
+type DatabaseConfig<SchemaExtension extends object = {}> = {
+  kysely: ReactiveKysely<DatabaseSchema & SchemaExtension>
 }
 
 export type Mutation = Selectable<DatabaseSchema['mutations']>
 
-export class Database<DB extends DatabaseSchema = DatabaseSchema> {
-  private kysely: ReactiveKysely<DB>
+/**
+ * `SchemaExtension` types the app's own tables, stored in the same SQLite database
+ * as repliql's tables.
+ */
+export class Database<SchemaExtension extends object = {}> {
+  // repliql only queries its own tables, so internal queries use the base schema.
+  // Typed against `DatabaseSchema & SchemaExtension`, Kysely's types can't be resolved
+  // while `SchemaExtension` is still a type parameter.
+  private kysely: ReactiveKysely<DatabaseSchema>
 
   private migrationPromise: undefined | Promise<MigrationResultSet>
 
-  constructor({ kysely }: DatabaseConfig<DB>) {
-    this.kysely = kysely
+  constructor({ kysely }: DatabaseConfig<SchemaExtension>) {
+    // ReactiveKysely isn't covariant in its schema, so narrowing it needs a cast
+    this.kysely = kysely as unknown as ReactiveKysely<DatabaseSchema>
   }
 
   public async migrate(): Promise<MigrationResultSet> {
@@ -65,8 +73,14 @@ export class Database<DB extends DatabaseSchema = DatabaseSchema> {
     return this.migrationPromise
   }
 
-  public get client(): ReactiveKysely<DatabaseSchema> {
-    return this.kysely as unknown as ReactiveKysely<DatabaseSchema>
+  /** Typed with repliql's own tables only */
+  public get repliqlClient(): ReactiveKysely<DatabaseSchema> {
+    return this.kysely
+  }
+
+  /** The same client, typed with repliql's tables and the app's `SchemaExtension` tables */
+  public get extendedClient(): ReactiveKysely<DatabaseSchema & SchemaExtension> {
+    return this.kysely as unknown as ReactiveKysely<DatabaseSchema & SchemaExtension>
   }
 
   public async upsertEntities(args: {
@@ -80,7 +94,7 @@ export class Database<DB extends DatabaseSchema = DatabaseSchema> {
       return
     }
 
-    const db = trx || this.client
+    const db = trx || this.repliqlClient
 
     const $updatedAt = new Date().toISOString()
     const values = entities.map(data => ({
@@ -137,7 +151,7 @@ export class Database<DB extends DatabaseSchema = DatabaseSchema> {
       updatedByOperationKey: byOperationKey,
     }))
 
-    await this.client
+    await this.repliqlClient
       .insertInto('queries')
       .values(values)
       .onConflict(oc =>
@@ -156,7 +170,7 @@ export class Database<DB extends DatabaseSchema = DatabaseSchema> {
       return []
     }
 
-    const result = await this.client
+    const result = await this.repliqlClient
       .selectFrom('queries')
       .select(['id', 'data'])
       .where('id', 'in', queryIds)
@@ -171,7 +185,7 @@ export class Database<DB extends DatabaseSchema = DatabaseSchema> {
       return []
     }
 
-    const result = await this.client
+    const result = await this.repliqlClient
       .selectFrom('entities')
       .select(['__typename', 'id', 'data', '__ref'])
       .where('__ref', 'in', entityRefs)
@@ -193,7 +207,7 @@ export class Database<DB extends DatabaseSchema = DatabaseSchema> {
       throw new Error('Missing __typename to find entities')
     }
 
-    let query = this.client
+    let query = this.repliqlClient
       .selectFrom('entities')
       .select('__ref')
       .where('__typename', 'in', typenames)
@@ -261,7 +275,7 @@ export class Database<DB extends DatabaseSchema = DatabaseSchema> {
   }) {
     const { id, name, query, variables, extensions, context, status } = args
 
-    const mutation = await this.client
+    const mutation = await this.repliqlClient
       .insertInto('mutations')
       .values([
         {
@@ -291,7 +305,7 @@ export class Database<DB extends DatabaseSchema = DatabaseSchema> {
     // Record mutation patch
     const $updatedAt = new Date().toISOString()
 
-    return this.client.transaction().execute(async trx => {
+    return this.repliqlClient.transaction().execute(async trx => {
       await trx
         .insertInto('mutationPatches')
         .values(
@@ -321,7 +335,7 @@ export class Database<DB extends DatabaseSchema = DatabaseSchema> {
   }
 
   public async claimNextPendingMutation() {
-    return this.client
+    return this.repliqlClient
       .updateTable('mutations')
       .set('status', 'inflight')
       .set('$updatedAt', new Date().toISOString())
@@ -348,7 +362,7 @@ export class Database<DB extends DatabaseSchema = DatabaseSchema> {
   }
 
   public async requeueInflightMutations() {
-    await this.client
+    await this.repliqlClient
       .updateTable('mutations')
       .set('status', 'pending')
       .set('$updatedAt', new Date().toISOString())
@@ -357,7 +371,7 @@ export class Database<DB extends DatabaseSchema = DatabaseSchema> {
   }
 
   public async requeueInflightMutation(mutationId: string) {
-    await this.client
+    await this.repliqlClient
       .updateTable('mutations')
       .set('status', 'pending')
       .set('$updatedAt', new Date().toISOString())
@@ -370,7 +384,7 @@ export class Database<DB extends DatabaseSchema = DatabaseSchema> {
     const { mutationId, status } = args
 
     // Change mutation status
-    const mutation = await this.client
+    const mutation = await this.repliqlClient
       .updateTable('mutations')
       .set('$updatedAt', new Date().toISOString())
       .set('status', status)
@@ -387,7 +401,7 @@ export class Database<DB extends DatabaseSchema = DatabaseSchema> {
   async cleanEntityBases(args?: { onlyMutationId?: string }) {
     const { onlyMutationId } = args ?? {}
 
-    return await this.client
+    return await this.repliqlClient
       .updateTable('entities')
       // @ts-ignore
       .set('data', eb => eb.ref('base'))
@@ -416,7 +430,7 @@ export class Database<DB extends DatabaseSchema = DatabaseSchema> {
   }
 
   async reapplyAllMutationPatches() {
-    return await this.client
+    return await this.repliqlClient
       // 1. Create the ordered sequence of patches
       .with('ordered_patches', db =>
         db
@@ -495,7 +509,7 @@ export class Database<DB extends DatabaseSchema = DatabaseSchema> {
   }
 
   async purgeResolvedMutations() {
-    await this.client
+    await this.repliqlClient
       .deleteFrom('mutations')
       .where('status', 'in', RESOLVED_MUTATION_STATUSES)
       .execute()

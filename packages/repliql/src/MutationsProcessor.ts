@@ -11,13 +11,13 @@ import {
 
 import type { Database, Mutation } from './database'
 
-type MutationProcessorConfig = {
-  db: Database
+type MutationProcessorConfig<SchemaExtension extends object = {}> = {
+  db: Database<SchemaExtension>
   client: Pick<Client, 'reexecuteOperation'>
 }
 
-export class MutationsProcessor {
-  private db: Database
+export class MutationsProcessor<SchemaExtension extends object = {}> {
+  private db: Database<SchemaExtension>
   private client: Pick<Client, 'reexecuteOperation'>
 
   private mutationOperations = new Map<string, Operation>()
@@ -27,7 +27,7 @@ export class MutationsProcessor {
   private cyclePromise: Promise<void> | undefined
   private queuedCycle = false
 
-  constructor({ db, client }: MutationProcessorConfig) {
+  constructor({ db, client }: MutationProcessorConfig<SchemaExtension>) {
     this.db = db
     this.client = client
   }
