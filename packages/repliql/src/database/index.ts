@@ -1,7 +1,7 @@
 import type { ReactiveKysely } from '@repliql/reactive-kysely'
 import { toJsonbPreserveNulls } from '@repliql/reactive-kysely'
 import { Entity, EntityRef, getEntityRef, isPrimitive, Primitive } from '@repliql/utils'
-import { type MigrationResultSet, Migrator, Selectable, sql, Transaction } from 'kysely'
+import { Migrator, Selectable, sql, Transaction } from 'kysely'
 
 import {
   ACTIVE_MUTATION_STATUSES,
@@ -21,20 +21,20 @@ export type Mutation = Selectable<DatabaseSchema['mutations']>
  * `SchemaExtension` types the app's own tables, stored in the same SQLite database
  * as repliql's tables.
  */
-export class Database<SchemaExtension extends object = {}> {
+export abstract class Database<SchemaExtension extends object = {}> {
   // repliql only queries its own tables, so internal queries use the base schema.
   // Typed against `DatabaseSchema & SchemaExtension`, Kysely's types can't be resolved
   // while `SchemaExtension` is still a type parameter.
-  private kysely: ReactiveKysely<DatabaseSchema>
+  protected kysely: ReactiveKysely<DatabaseSchema>
 
-  private migrationPromise: undefined | Promise<MigrationResultSet>
+  protected migrationPromise: undefined | Promise<void>
 
   constructor({ kysely }: DatabaseConfig<SchemaExtension>) {
     // ReactiveKysely isn't covariant in its schema, so narrowing it needs a cast
     this.kysely = kysely as unknown as ReactiveKysely<DatabaseSchema>
   }
 
-  public async migrate(): Promise<MigrationResultSet> {
+  public async migrate(): Promise<void> {
     if (!this.migrationPromise) {
       this.migrationPromise = Promise.resolve().then(async () => {
         await sql`
@@ -66,12 +66,15 @@ export class Database<SchemaExtension extends object = {}> {
           },
         })
 
-        return migrator.migrateToLatest()
+        await migrator.migrateToLatest()
+        await this.migrateExtension()
       })
     }
 
     return this.migrationPromise
   }
+
+  protected abstract migrateExtension(): Promise<void>
 
   /** Typed with repliql's own tables only */
   public get repliqlClient(): ReactiveKysely<DatabaseSchema> {
